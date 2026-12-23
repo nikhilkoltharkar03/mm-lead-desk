@@ -91,3 +91,36 @@ Imagine asking an assistant for a list of 400 clients along with who owns each c
 - `test/leads-performance.test.js` seeds 50 leads (half owned, varying 0/1/2 notes) and asserts `GET /api/leads` runs in `<= 2` queries total while returning accurate `owner_name`, `notes_count` (including `0`), and `created_at DESC` ordering.
 - **Before fix:** failed — executed **77 queries**.
 - **After fix:** passed — executes **2 queries** total (constant regardless of how many leads exist).
+
+---
+
+## 4. Sales manager can see Accounts team leads
+
+**Reported symptom:** "A sales manager says she can see leads that belong to the Accounts team."
+
+### In plain English
+Lead Desk has three permission levels: **Admins** see everything, **Managers** should only see leads for their own team (Sales or Accounts), and **Members** should only see their own or unassigned leads in their team. Because of a permission rule mistake, managers were accidentally given the same "see everything" pass as admins. On top of that, anyone who knew or guessed a lead's ID number could open it or add a note to it even if it belonged to another team.
+
+### How we found it
+- Inspected `server/lib/access.js` and compared the comment describing the intended rules with the actual `if` condition.
+- Checked every route in `server/app.js` that accesses leads (`GET /api/leads`, `GET /api/leads/:id`, `POST /api/leads/:id/notes`) and noticed the two single-lead routes never checked `leadScope(req.user)`.
+- Reproduced both leaks in `test/access.test.js`: the Sales manager saw 5 leads (including the Accounts lead) and received `200 OK` when requesting the Accounts lead directly by ID.
+
+### Root cause
+- **Simple:** Two permission bugs: managers were accidentally granted full admin visibility, and the individual lead pages didn't double-check who was asking.
+- **Technical:**
+  1. In `server/lib/access.js`, `if (user.role === 'admin' || user.role === 'manager') return { where: '1 = 1', params: [] };` bypassed team filtering for managers. It also fell through to member scope for any unexpected role instead of failing closed.
+  2. In `server/app.js`, `GET /api/leads/:id` and `POST /api/leads/:id/notes` queried `WHERE id = ?` without applying `leadScope(req.user)` (an IDOR / missing object-level authorization check).
+
+### How we fixed it
+- Updated `leadScope()` in `server/lib/access.js`:
+  - `admin` → all leads (`1 = 1`).
+  - `manager` → only their team (`leads.team = ?`).
+  - `member` → their team, assigned to them or unassigned.
+  - Any unknown role → fail closed (`1 = 0`).
+- Applied `leadScope(req.user)` to both `GET /api/leads/:id` and `POST /api/leads/:id/notes` in `server/app.js` (`WHERE leads.id = ? AND (${scope.where})`), returning `404` when a lead doesn't exist or isn't visible to the user (which also avoids leaking whether a hidden lead ID exists).
+
+### Verification
+- `test/access.test.js` tests admin, sales manager, accounts manager, and sales members across `GET /api/leads`, `GET /api/leads/:id`, and `POST /api/leads/:id/notes`.
+- **Before fix:** both tests failed (sales manager saw 5/5 leads instead of 4/4, and got `200` on an Accounts lead).
+- **After fix:** both tests passed (managers see only their team; unauthorized direct reads/note posts return `404` with no notes created; admins still see everything).
