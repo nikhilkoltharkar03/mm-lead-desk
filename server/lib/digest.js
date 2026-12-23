@@ -1,13 +1,20 @@
 const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
 const SALES_HEAD = 'sales-head@leaddesk.example';
 
-// The daily summary covers "yesterday" in India (IST).
-export function digestWindow(now = new Date()) {
-  const ymd = new Date(now.getTime() - 24 * 60 * 60 * 1000 + IST_OFFSET_MS).toISOString().slice(0, 10);
+// Returns the start and end of an IST calendar day (0 = today, -1 = yesterday),
+// independent of the server's local timezone.
+export function istDayBounds(now = new Date(), dayOffset = 0) {
+  const ymd = new Date(now.getTime() + IST_OFFSET_MS + dayOffset * DAY_MS).toISOString().slice(0, 10);
   // Always specify +05:30 explicitly: AWS Lambda runs in UTC even in ap-south-1 (Mumbai).
   const start = new Date(`${ymd}T00:00:00.000+05:30`);
   const end = new Date(`${ymd}T23:59:59.999+05:30`);
   return { ymd, start, end };
+}
+
+// The daily summary covers "yesterday" in India (IST).
+export function digestWindow(now = new Date()) {
+  return istDayBounds(now, -1);
 }
 
 export async function runDigest(db, mailer, now = new Date()) {

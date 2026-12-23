@@ -29,3 +29,36 @@ Every morning at 9:00 AM IST, Lead Desk sends an email listing all enquiries fro
 - `test/digest.test.js` runs under `TZ=UTC` and checks leads at `23:59:59.999` IST (two days ago, excluded), `00:00:00` IST, `01:30:00` IST, `05:29:59` IST, `23:59:59.999` IST (yesterday, all 4 included), and `00:00:00` IST (today, excluded).
 - **Before fix:** failed — only 1 of 4 leads (`Evening 23:59 IST`) was returned.
 - **After fix:** passed — all 4 leads returned and included in the outbox summary email.
+
+---
+
+## 2. "Leads today" counter drops back to zero on the live site
+
+**Reported symptom:** "The Leads today counter sometimes drops back to zero on the live site. It works fine on the developer's laptop."
+
+### In plain English
+Instead of counting today's leads from the database, the app kept a tally on a "sticky note" inside the server's temporary memory. On a developer's laptop there is only one server that never turns off, so the sticky note always looks right. On the live website, however, the cloud spins up **multiple copies** of the server and turns idle ones off — so a new copy starts with a blank sticky note showing `0`. Depending on which copy answered your refresh, the number could suddenly drop back to zero.
+
+### How we found it
+- Read the production notes in `README.md` (AWS Lambda runs multiple copies in parallel and freezes/shuts down idle ones).
+- Spotted `let leadsToday = 0` and `let counterDay = clock().toDateString()` inside `createApp()` in `server/app.js`.
+- Reproduced the issue in `test/stats.test.js` by starting two API instances sharing the same database: creating a lead on instance A gave `1` on A, but `0` on B.
+
+### Root cause
+- **Simple:** The counter lived in temporary server memory instead of the shared database. It also used the server's local date (UTC) instead of India time (IST), and only reset when a new lead arrived.
+- **Technical:** `leadsToday` and `counterDay` were closure variables in `createApp()` (`server/app.js`). In a stateless, multi-instance Lambda deployment:
+  1. Each instance maintains its own isolated counter, so `/api/stats` returns inconsistent counts or `0` after a cold start.
+  2. `clock().toDateString()` uses the server's local timezone (UTC on Lambda) instead of IST.
+  3. The counter only reset inside `POST /api/leads`, so after midnight with zero new leads, `GET /api/stats` would continue showing yesterday's count.
+
+### How we fixed it
+- Removed the in-memory `leadsToday` and `counterDay` variables and the counter update in `POST /api/leads`.
+- Extracted a shared `istDayBounds(now, dayOffset)` helper in `server/lib/digest.js` so both the daily summary and the dashboard counter use the exact same explicit `+05:30` IST day boundaries.
+- Updated `GET /api/stats` to query SQLite directly for leads whose `created_at` falls within today's IST day window (`start.toISOString()` to `end.toISOString()`).
+
+### Verification
+- `test/stats.test.js` runs under `TZ=UTC` and verifies:
+  1. Two separate API instances sharing a DB both report `leadsToday: 1` after a lead is created on only one of them.
+  2. At `02:00 AM IST` (`20:30 UTC` the previous day), leads from earlier that morning IST are counted and a lead from `23:59 IST` yesterday is excluded — even without any new lead arriving.
+- **Before fix:** both tests failed (returned `0`).
+- **After fix:** both tests passed.
