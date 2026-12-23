@@ -124,3 +124,41 @@ Lead Desk has three permission levels: **Admins** see everything, **Managers** s
 - `test/access.test.js` tests admin, sales manager, accounts manager, and sales members across `GET /api/leads`, `GET /api/leads/:id`, and `POST /api/leads/:id/notes`.
 - **Before fix:** both tests failed (sales manager saw 5/5 leads instead of 4/4, and got `200` on an Accounts lead).
 - **After fix:** both tests passed (managers see only their team; unauthorized direct reads/note posts return `404` with no notes created; admins still see everything).
+
+---
+
+## 5. Notes show up empty after the latest database migration
+
+**Reported symptom:** "After the latest database migration, the notes on every lead show up empty."
+
+### In plain English
+The team recently added a new column called `content` to store formatted notes, planning to copy all old notes over from the previous column (`body`). However, a one-word typo in the copy command told the database: "copy the note only if the new box is **already filled in**" instead of "only if the new box is **empty**." Because every new box started out blank, **zero** old notes were copied — and since the app started reading from the new box, every existing note looked empty (even though the original text was still safely stored in the old column).
+
+### How we found it
+- Inspected `server/migrations/003_notes_content.sql` and spotted `WHERE content IS NOT NULL`.
+- Confirmed `GET /api/leads/:id` in `server/app.js` reads `notes.content AS text`.
+- Also noticed `server/seed.js` inserts sample notes into `body` only (leaving `content` as `NULL`) after migrations have already run.
+- Reproduced the exact production upgrade sequence in `test/notes-migration.test.js`: pre-`003` note came back as `text: null`.
+
+### Root cause
+- **Simple:** A flipped condition (`IS NOT NULL` instead of `IS NULL`) skipped every single existing note during the copy step.
+- **Technical:** `server/migrations/003_notes_content.sql` runs:
+  ```sql
+  ALTER TABLE notes ADD COLUMN content TEXT;
+  UPDATE notes SET content = body WHERE content IS NOT NULL;
+  ```
+  Adding a nullable column initializes every existing row's `content` to `NULL`, so `WHERE content IS NOT NULL` matches 0 rows. Because migration `003` has already been recorded in `schema_migrations` in production, editing it would never re-run against the live database (and violates append-only migration rules noted in `README.md`).
+
+### How we fixed it
+- Left `server/migrations/003_notes_content.sql` **untouched**.
+- Added a new migration `server/migrations/005_backfill_notes_content.sql`:
+  ```sql
+  UPDATE notes SET content = body WHERE content IS NULL;
+  ```
+  This safely copies legacy `body` text into `content` for every blank row without overwriting any newer note whose `content` was already written.
+- Updated `server/seed.js` so sample notes populate both `body` and `content`, matching `POST /api/leads/:id/notes`.
+
+### Verification
+- `test/notes-migration.test.js` replays migrations `001` → `002` → insert old note → `003` → insert new note with distinct `content` → `migrate(db)` (runs `004` and `005`).
+- **Before fix:** failed — old note returned `text: null`.
+- **After fix:** passed — old note returns `'Called client, waiting for reply.'` and the newer note keeps `'newer formatted content'`.
