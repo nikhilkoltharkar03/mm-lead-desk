@@ -162,3 +162,49 @@ The team recently added a new column called `content` to store formatted notes, 
 - `test/notes-migration.test.js` replays migrations `001` → `002` → insert old note → `003` → insert new note with distinct `content` → `migrate(db)` (runs `004` and `005`).
 - **Before fix:** failed — old note returned `text: null`.
 - **After fix:** passed — old note returns `'Called client, waiting for reply.'` and the newer note keeps `'newer formatted content'`.
+
+---
+
+## 6. Duplicate leads and duplicate thank-you emails
+
+**Reported symptom:** "Some people get our thank-you message twice, and their lead shows up twice in the list."
+
+### In plain English
+When someone on a slow mobile connection taps **Send** twice, the form actually sends a unique ticket number (`submission_id`) so the server can recognize it's the same enquiry. Unfortunately, the app failed at three layers:
+1. The **Send** button stayed clickable while sending, making double-taps easy.
+2. The database didn't enforce that each ticket number can only be saved **once**.
+3. The server sent the thank-you email **before** saving the enquiry, so two requests arriving together both sent an email and both saved a copy.
+
+### How we found it
+- Read the production notes in `README.md` (mobile users on slow connections often tap Send more than once).
+- Inspected `web/src/EnquiryForm.jsx` (no `disabled`/in-flight guard), `server/migrations/001_init.sql` (`submission_id TEXT` with no `UNIQUE` constraint), and `POST /api/leads` in `server/app.js` (`await mailer.send(...)` runs before `INSERT INTO leads`).
+- Reproduced concurrent double-taps (`Promise.all`), sequential retries, and missing DB uniqueness in `test/dedup.test.js`.
+
+### Root cause
+- **Simple:** There was no "one enquiry per ticket number" lock on the database, emails went out before checking/saving, and the form didn't lock the button while sending.
+- **Technical:**
+  - `leads.submission_id` lacked a unique index.
+  - `POST /api/leads` executed `await mailer.send(...)` before `INSERT INTO leads`, creating a race window where concurrent requests with the same `submission_id` both send emails and insert duplicate rows. (A naive `SELECT`-then-`send`-then-`INSERT` check would still suffer from this TOCTOU race condition.)
+  - `EnquiryForm.jsx` never disabled the submit button while a request was in flight.
+
+### How we fixed it
+1. **Database (`server/migrations/006_unique_submission_id.sql`):**
+   - Added a partial unique index `idx_leads_submission_id ON leads (submission_id) WHERE submission_id IS NOT NULL` (so multiple rows with `NULL` `submission_id` are still permitted).
+   - Before creating the index, any pre-existing duplicate `submission_id`s (other than the earliest row by `id`) have their `submission_id` cleared to `NULL` so the migration runs cleanly without deleting leads or violating foreign keys on `notes`.
+2. **Backend (`server/app.js`):**
+   - Reordered `POST /api/leads` to perform an atomic insert **first** using `ON CONFLICT (submission_id) WHERE submission_id IS NOT NULL DO NOTHING`.
+   - When `result.changes === 0`, the duplicate request skips `mailer.send(...)`, looks up the existing lead `id`, and returns `200 { id, duplicate: true }` so retries look successful to the caller.
+   - Only the single winning insert sends the thank-you email and returns `201 { id }`.
+   - Trimmed `submission_id` (falling back to `null` if blank) and trimmed `email` before sending.
+   - *Note:* If email sending fails after the DB insert, the lead is still safely saved without risking duplicate emails; a future improvement could move email sending to a transactional outbox/retry queue.
+3. **Frontend (`web/src/EnquiryForm.jsx`):**
+   - Added a `submitting` state to guard `submit()` and disable the **Send** button (showing `Sending...`) until the request finishes.
+
+### Verification
+- `test/dedup.test.js` verifies:
+  1. Concurrent double-submit (`Promise.all`) returns one `201` and one `200` with the same `id`, and creates exactly `1` lead and `1` outbox email.
+  2. Sequential retry with the same `submission_id` keeps `1` lead and `1` outbox email.
+  3. Multiple submissions without `submission_id` still create separate leads and emails.
+  4. Migration `006` applies cleanly even when duplicate `submission_id` rows already exist, preserves both historical rows, and rejects future duplicates.
+- **Before fix:** 3 of 4 tests failed (duplicate leads/emails created, no DB uniqueness).
+- **After fix:** all 4 tests passed.
